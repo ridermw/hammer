@@ -142,14 +142,21 @@ async def test_unusable_offline_file_is_preserved_and_ignored(tmp_path: Path, ba
     assert [p.read_text(encoding="utf-8") for p in _outputs(tmp_path, "transcript-rejected-*.json")] == [bad]
 
 
-@pytest.mark.parametrize("second", ['{"items": [{"role": "user", "content": "edit two"}]}', "{broken json"])
-async def test_second_edit_before_first_prompt_still_archives_original(tmp_path: Path, second: str) -> None:
+@pytest.mark.parametrize(("second", "expected"), [
+    ('{"items": [{"role": "user", "content": "edit two"}]}', ["edit two"]),
+    ("{broken json", ["old q", "old a"]),
+])
+async def test_second_edit_before_first_prompt_replaces_the_first(
+    tmp_path: Path, second: str, expected: list[str]
+) -> None:
     _seed(tmp_path, [Q, A], [{"role": "user", "content": "edit one"}])
-    async with _harness(tmp_path, FlakyClient([[{"reply": "ok"}]])) as h:
+    client = FlakyClient([[{"reply": "ok"}]])
+    async with _harness(tmp_path, client) as h:
         (tmp_path / "sess" / "transcript.json").write_text(second, encoding="utf-8")
         res = await h.run("next")
 
     assert res.reply == "ok"
+    assert [e["data"]["content"] for e in client.sessions[0].rpc.history.imported[0]] == expected
     archives = [p.read_text(encoding="utf-8") for p in _outputs(tmp_path, "transcript-edit-*.json")]
     assert len(archives) == 1 and "old q" in archives[0]
 
