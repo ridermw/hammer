@@ -1105,8 +1105,10 @@ class HammerHarness:
         await self.start()
         errors: list[str] = []
         edited = self._adopt_offline_edit(errors)
+        # A process that died mid-turn leaves calls that can't be found once a new prompt follows them.
+        repaired = self.transcript.close_dangling_tool_calls("[turn failed before completion]")
         prior_items = list(self.transcript.items)
-        need_import = self._session is None or edited
+        need_import = self._session is None or edited or bool(repaired)
 
         self.transcript.record_prompt(user_prompt)
         self.trajectory.record("user", text=user_prompt)

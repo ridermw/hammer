@@ -341,6 +341,21 @@ async def test_new_prompt_supersedes_failed_turn(tmp_path: Path) -> None:
     assert client.sessions[1].prompts_received == ["second"]
 
 
+async def test_new_prompt_after_process_died_closes_unfinished_tool_call(tmp_path: Path) -> None:
+    call = {"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}
+    items = [Q, {"role": "assistant", "content": "", "tool_calls": [call]}]
+    _seed(tmp_path, items, items)
+    (tmp_path / "sess" / ".state" / "turn.json").write_text('{"status": "running"}', encoding="utf-8")
+    client = FlakyClient([[{"reply": "ok"}]])
+    async with _harness(tmp_path, client) as h:
+        assert (await h.run("something else")).reply == "ok"
+
+    assert client.sessions[0].rpc.history.imported[0][-1]["type"] == "tool.execution_complete"
+    disk = _disk(tmp_path)
+    assert [i["role"] for i in disk] == ["user", "assistant", "tool", "user", "assistant"]
+    assert disk[2]["tool_call_id"] == "c1" and disk[2]["success"] is False
+
+
 # --- surfaces ---------------------------------------------------------------
 
 
@@ -362,6 +377,7 @@ async def test_repl_survives_failed_turn_and_retries(tmp_path: Path) -> None:
 def test_cli_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
                    selector: str, fmt: str) -> None:
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HAMMER_HOME", str(tmp_path / "home"))
 
     def last_payload() -> dict[str, Any]:
         text = capsys.readouterr().out
