@@ -15,10 +15,28 @@ Run `hammer` with no arguments to start an interactive session in the current di
 | `/thinking [on\|off]` | Toggle dimmed chain-of-thought (`reasoning_delta`) streaming in the REPL |
 | `/yolo` | Toggle auto-approval (`auto` vs. `interactive`) for tool calls in the current session |
 | `/jobs [tail\|kill <pid>]` | List backgrounded (`background_after_s`) commands, tail their log, or terminate by PID |
+| `/retry` | Continue the last turn after it failed (see [Session recovery](#session-recovery)) |
 | `/skills` | List skills attached via `--skills` or `--skill-file` |
 | `/sessions` | List recent sessions for this directory (resume later with `hammer --resume <id>`) |
 | `/clear` | Start a new empty session |
 | `/status`, `/transcript`, `/help`, `/exit` | Print meter/session info, show `transcript.json` path, show help, quit |
+
+## Session Recovery
+
+**Retry a failed turn.** If a turn fails (dropped connection, timeout, SDK error) or its Hammer process dies, continue it from saved history:
+
+```bash
+hammer --resume <id> --retry            # or: hammer -c --retry
+hammer --resume <id> --retry --json     # same result shape as hammer -p --json
+```
+
+In the REPL, use `/retry`. Hammer does not resend the original prompt or rerun completed tool calls. Calls that had not finished are marked as failed so the model can check their effects first. Retry is never automatic, does not undo file changes, and is refused after a normal finish, Ctrl+C, or a budget stop. Repeat model, permission and budget flags as you would for any `--resume`.
+
+**Edit history offline.** You can edit a session's `transcript.json` before resuming it. The edit stays provisional until the Copilot SDK accepts it:
+
+- **Accepted:** the previous history is archived to `log/outputs/transcript-edit-NNN.json`.
+- **Rejected or unreadable:** your version is saved to `log/outputs/transcript-rejected-NNN.json`, the last accepted history is restored, and your new prompt is still sent once. The result lists the problem in `errors`, so headless runs exit with code 1.
+- **Connection failure:** the edit is kept and tried again on the next prompt or retry.
 
 ## MCP Configuration (`cli` Bridge vs. `--mcp-native`)
 

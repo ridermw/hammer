@@ -60,8 +60,9 @@ Multi-account selection works natively through the Copilot SDK: run `hammer acco
 
 | Command | Purpose |
 |---|---|
-| `hammer` | Interactive REPL in cwd (`/model`, `/effort`, `/thinking`, `/yolo`, `/jobs`, `/account`, `/skills`, `/sessions`, `/clear`, Ctrl+C cancels turn) |
+| `hammer` | Interactive REPL in cwd (`/model`, `/effort`, `/thinking`, `/yolo`, `/jobs`, `/retry`, `/account`, `/skills`, `/sessions`, `/clear`, Ctrl+C cancels turn) |
 | `hammer -p "<task>"` | Headless worker (`--json`, `--stream-json`, `--max-turns N`, `--max-tokens N`) |
+| `hammer --resume <id> --retry` | Continue a failed turn from saved history without resending its prompt (`-c --retry` for the latest session) |
 | `hammer acp` | Agent Client Protocol (ACP v1) stdio server for Zed and orchestrators |
 | `hammer skill [--install]` | Print or install `hammer`'s bundled `SKILL.md` for OpenCode, Copilot CLI, and Claude Code |
 | `hammer login` / `logout` / `accounts` | Device-code OAuth, GHE/EMU host support, and SDK-native multi-account selection |

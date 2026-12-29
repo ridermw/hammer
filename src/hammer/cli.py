@@ -246,6 +246,11 @@ class _RootParser(argparse.ArgumentParser):
         # paths separate until both sides of the command have been parsed.
         parsed.skills = parsed.skills + vars(parsed).pop("command_skills", [])
         parsed.sandbox_allow = list(parsed.sandbox_allow) + list(vars(parsed).pop("command_sandbox_allow", []))
+        if parsed.retry:
+            if parsed.subcommand is not None or parsed.prompt is not None:
+                self.error("--retry cannot be combined with -p or a subcommand")
+            if not (parsed.resume or parsed.continue_last):
+                self.error("--retry needs a session: use --resume SESSION_ID or -c")
         return parsed
 
 
@@ -259,6 +264,10 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("-p", "--prompt", help="Run one task headlessly and print the final reply on stdout.")
     parser.add_argument("-c", "--continue", dest="continue_last", action="store_true", help="Resume last session in cwd.")
     parser.add_argument("--resume", metavar="SESSION_ID", help="Resume a specific session by ID or prefix.")
+    parser.add_argument(
+        "--retry", action="store_true",
+        help="With --resume or -c: headlessly continue the session's failed turn without resending its prompt.",
+    )
     parser.add_argument("--model", help="Copilot model ID (default: HAMMER_MODEL or 'auto').")
     parser.add_argument("--effort", choices=["low", "medium", "high"], help="Optional reasoning effort.")
     parser.add_argument(
@@ -276,10 +285,10 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--skills", action="append", type=Path, default=[], help="Skill directory or SKILL.md path (repeatable).")
     parser.add_argument("--skill-file", type=Path, help="Pin a single SKILL.md directly into the session prompt.")
     parser.add_argument("--copilot-home", type=Path, help="Override Copilot SDK state directory.")
-    parser.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON result for headless -p runs.")
+    parser.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON result for headless -p and --retry runs.")
     parser.add_argument(
         "--stream-json", action="store_true",
-        help="With -p: stream newline-delimited JSON events to stdout, ending with a 'result' event.",
+        help="With -p or --retry: stream newline-delimited JSON events to stdout, ending with a 'result' event.",
     )
     _add_budget_args(parser)
     _add_timing_args(parser)
@@ -1264,7 +1273,7 @@ async def _cmd_headless(args: argparse.Namespace) -> int:
         skill_provider=provider,
         active_skill_markdown=active_md,
     ) as harness:
-        res = await harness.run(args.prompt)
+        res = await (harness.retry() if args.retry else harness.run(args.prompt))
 
     result = {
         "ok": True,
@@ -1306,7 +1315,7 @@ def _emit_headless_json_error(args: argparse.Namespace, exc: BaseException) -> N
 def main(argv: list[str] | None = None) -> None:
     parser = _build_parser()
     args = parser.parse_args(argv)
-    headless_json = args.subcommand is None and args.prompt is not None and _wants_json(args)
+    headless_json = args.subcommand is None and (args.prompt is not None or args.retry) and _wants_json(args)
     try:
         if args.subcommand == "acp":
             code = asyncio.run(_cmd_acp(args))
@@ -1344,7 +1353,7 @@ def main(argv: list[str] | None = None) -> None:
             code = _cmd_adopt(args)
         elif args.subcommand == "skill":
             code = _cmd_skill(args)
-        elif args.prompt is not None:
+        elif args.prompt is not None or args.retry:
             code = asyncio.run(_cmd_headless(args))
         else:
             code = asyncio.run(_cmd_repl(args))

@@ -195,6 +195,26 @@ class BackgroundJob:
         return "running" if rc is None else f"exited({rc})"
 
 
+RETRY_PROMPT = (
+    "[harness] The previous turn failed before it finished. The history above is intact, including the results "
+    "of completed tool calls. Continue from where it stopped and do not repeat completed commands. A tool call "
+    "marked as failed before completion may have partly run, so check its effects before running it again."
+)
+
+
+class NothingToRetryError(RuntimeError):
+    """Raised by HammerHarness.retry() when the session's last turn did not fail."""
+
+
+class _HistoryRejectedError(RuntimeError):
+    """The SDK refused imported history, as opposed to being unreachable."""
+
+
+def _is_transport_error(exc: BaseException) -> bool:
+    # The SDK does not export ProcessExitedError publicly, so match it by name.
+    return isinstance(exc, (OSError, TimeoutError)) or type(exc).__name__ == "ProcessExitedError"
+
+
 @dataclass
 class RunResult:
     session_dir: Path
@@ -344,6 +364,10 @@ class HammerHarness:
         # Advisory lock: a second process driving the same session fails fast with SessionBusyError.
         self._lock.acquire()
         try:
+            # Another process may have advanced this session before the lock was ours.
+            # An unreadable file is left for the next turn to report as an invalid edit.
+            with contextlib.suppress(ValueError):
+                self.transcript.load_existing()
             self._shell_env = self._build_mcp_shell_env(self.session_dir)
             if self._borrowed_client is not None:
                 self._client = self._borrowed_client
@@ -457,6 +481,8 @@ class HammerHarness:
         if note:
             self.transcript.append_assistant(note)
         self.transcript.save(mark_good=True)
+        if not failed:
+            self._set_turn_status(None)
         self.trajectory.record("turn_failed" if failed else "user_interrupt", killed_processes=killed)
         self._emit("interrupted", killed_processes=killed)
         return killed
@@ -755,6 +781,8 @@ class HammerHarness:
                         f"[harness] transcript.json was edited but could not be loaded ({edit.error}); "
                         "keeping the previous transcript."
                     )
+                    if (rejected := self.transcript.archive_rejected()) is not None:
+                        err_note += f" Your version was saved at {rejected}."
                     self.trajectory.record("transcript_edit", valid=False, error=edit.error)
                     self._emit("transcript_edit", valid=False, error=edit.error)
                     result_text = f"{result_text}\n{err_note}"
@@ -900,6 +928,7 @@ class HammerHarness:
         *,
         attachments: list[dict[str, Any]] | None = None,
         timeout_s: float | None = None,
+        source: str | None = None,
     ) -> Any:
         raw_timeout = float(getattr(self.config, "turn_timeout_s", 3600.0))
         if timeout_s is not None:
@@ -911,13 +940,16 @@ class HammerHarness:
             kwargs: dict[str, Any] = {"timeout": effective_timeout}
             if attachments:
                 kwargs["attachments"] = attachments
-            try:
-                return await self._session.send_and_wait(prompt, **kwargs)
-            except TypeError as exc:
-                if "timeout" in kwargs and "timeout" in str(exc):
-                    del kwargs["timeout"]
+            if source:
+                kwargs["source"] = source
+            while True:
+                try:
                     return await self._session.send_and_wait(prompt, **kwargs)
-                raise
+                except TypeError as exc:
+                    unsupported = next((k for k in ("timeout", "source") if k in kwargs and k in str(exc)), None)
+                    if unsupported is None:
+                        raise
+                    del kwargs[unsupported]
 
         if not self.budgets_enabled:
             return await send()
@@ -1014,7 +1046,12 @@ class HammerHarness:
 
         events = items_to_sdk_events(items)
         req = sdk.SessionHistoryImportConversationRequest.from_dict({"events": events})
-        await session.rpc.history.import_conversation(req)
+        try:
+            await session.rpc.history.import_conversation(req)
+        except Exception as exc:
+            if self.transcript.edited_pending and not _is_transport_error(exc):
+                raise _HistoryRejectedError(str(exc)) from exc
+            raise
 
     async def _destroy_session(self) -> None:
         if self._session is None:
@@ -1032,29 +1069,121 @@ class HammerHarness:
                 if self._client is not None:
                     await self._client.delete_session(old.session_id)
 
+    # ------------------------------------------------------------------ #
+    # Turn status: tells a failed or killed turn from one that ended normally
+    # ------------------------------------------------------------------ #
+
+    @property
+    def _turn_status_path(self) -> Path:
+        return self.session_dir / ".state" / "turn.json"
+
+    def _set_turn_status(self, status: str | None, *, error: str = "") -> None:
+        if status is None:
+            self._turn_status_path.unlink(missing_ok=True)
+        else:
+            write_json_atomic(self._turn_status_path, {"status": status, **({"error": error} if error else {})})
+
+    def _can_retry(self) -> bool:
+        """True after a failed turn. "running" counts too: we hold the lock, so its process died."""
+        try:
+            status = json.loads(self._turn_status_path.read_text(encoding="utf-8")).get("status")
+        except (OSError, ValueError, AttributeError):
+            return False
+        return status in ("failed", "running") and bool(self.transcript.items)
+
+    def _adopt_offline_edit(self, errors: list[str]) -> bool:
+        """Adopt an edit made between turns. Returns True if the SDK session must be rebuilt."""
+        edit = self.transcript.detect_and_adopt_edit()
+        if edit.edited and not edit.valid:
+            saved = self.transcript.archive_rejected()
+            where = f" (your version was saved at {saved})" if saved else ""
+            errors.append(f"Ignored invalid pre-turn transcript.json edit: {edit.error}{where}")
+        return edit.edited
+
     async def run(self, user_prompt: str) -> RunResult:
         """Run one user prompt through the native Copilot SDK agent loop."""
         await self.start()
+        errors: list[str] = []
+        edited = self._adopt_offline_edit(errors)
+        prior_items = list(self.transcript.items)
+        need_import = self._session is None or edited
+
+        self.transcript.record_prompt(user_prompt)
+        self.trajectory.record("user", text=user_prompt)
+        return await self._run_turn(
+            user_prompt, errors=errors, items_to_import=prior_items if need_import else None, prompt_in_history=True
+        )
+
+    async def retry(self) -> RunResult:
+        """Continue the last turn after it failed, from saved history and without resending its prompt.
+
+        Completed tool results are kept and never replayed. Files changed by the failed turn are not
+        rewound. Raises NothingToRetryError unless the last turn failed or its process died.
+        """
+        await self.start()
+        if not self._can_retry():
+            raise NothingToRetryError("No failed turn to retry in this session.")
+        errors: list[str] = []
+        self._adopt_offline_edit(errors)
+        self.transcript.close_dangling_tool_calls("[turn failed before completion]")
+        self.transcript.save(mark_good=True)
+        self.trajectory.record("retry")
+        return await self._run_turn(
+            RETRY_PROMPT, errors=errors, items_to_import=list(self.transcript.items), source="system"
+        )
+
+    async def _run_turn(self, prompt: str, *, errors: list[str], **kwargs: Any) -> RunResult:
+        """Drive one turn and record how it ended, repairing the transcript if it failed."""
+        self._set_turn_status("running")
+        try:
+            result = await self._turn_loop(prompt, errors=errors, **kwargs)
+        except Exception as exc:
+            # Record the failure before awaiting cleanup, which may itself be cancelled.
+            self._set_turn_status("failed", error=str(exc))
+            self.trajectory.record("turn_error", error=str(exc))
+            await self._repair_failed_turn()
+            raise
+        except BaseException:
+            self._set_turn_status(None)
+            raise
+        if result.terminal_error:
+            self._set_turn_status("failed", error=result.terminal_error)
+            if self.transcript.close_dangling_tool_calls("[turn failed before completion]"):
+                await self._destroy_session()
+                self.transcript.save(mark_good=True)
+        else:
+            self._set_turn_status(None)
+        return result
+
+    async def _repair_failed_turn(self) -> None:
+        """Stop leftover work and save a transcript that the next turn or a retry can import."""
+        with self._procs_lock:
+            self._cancel_epoch += 1
+        await self.terminate_running_processes()
+        state, self._active_state = self._active_state, None
+        if state is not None:
+            state.flush_pending_assistant_to_transcript()
+        if self._session is not None:
+            with contextlib.suppress(Exception):
+                await self._session.abort()
+        await self._destroy_session()
+        self.transcript.close_dangling_tool_calls("[turn failed before completion]")
+        self.transcript.save(mark_good=True)
+
+    async def _turn_loop(
+        self,
+        pending_prompt: str,
+        *,
+        errors: list[str],
+        items_to_import: list[dict[str, Any]] | None,
+        prompt_in_history: bool = False,
+        source: str | None = None,
+    ) -> RunResult:
         reloads = 0
         transcript_reloads = 0
-        errors: list[str] = []
         budget_reason: str | None = None
         self._budget_base = (self.meter.turns, self.meter.input_tokens + self.meter.output_tokens)
-
-        # Adopt any external/manual edit made between user prompts.
-        pre_edit = self.transcript.detect_and_adopt_edit()
-        prior_items = list(self.transcript.items)
-        need_import = bool(prior_items) and (self._session is None or pre_edit.edited)
-        if pre_edit.edited and not pre_edit.valid:
-            errors.append(f"Ignored invalid pre-turn transcript.json edit: {pre_edit.error}")
-
-        self.transcript.append_user(user_prompt)
-        self.transcript.save(mark_good=not self.transcript.edited_pending)
-        self.trajectory.record("user", text=user_prompt)
-
-        pending_prompt = user_prompt
         pending_attachments: list[dict[str, Any]] | None = None
-        items_to_import: list[dict[str, Any]] | None = prior_items if need_import else None
         final_reply = ""
         terminal_error = None
         raw_timeout = float(getattr(self.config, "turn_timeout_s", 3600.0))
@@ -1071,21 +1200,29 @@ class HammerHarness:
                         import_items=items_to_import,
                         reserve_inline_images=reserve_imgs,
                     )
-                except Exception as exc:
-                    if self.transcript.edited_pending and self.transcript.rollback_last_good():
-                        errors.append(f"Edited transcript rejected by SDK ({exc}); rolled back to last good state.")
-                        self.trajectory.record("transcript_rollback", error=str(exc))
-                        self._emit("transcript_rollback", error=str(exc))
-                        self._session = await self._create_sdk_session(
-                            import_items=list(self.transcript.items),
-                            reserve_inline_images=reserve_imgs,
-                        )
+                except _HistoryRejectedError as exc:
+                    if not self.transcript.rollback_last_good():
+                        raise
+                    errors.append(f"Edited transcript rejected by SDK ({exc}); rolled back to last good state.")
+                    self.trajectory.record("transcript_rollback", error=str(exc))
+                    self._emit("transcript_rollback", error=str(exc))
+                    restored = list(self.transcript.items)
+                    if prompt_in_history:
+                        # The prompt was saved with the snapshot but is still to be sent below.
+                        restored.pop()
+                    self._session = await self._create_sdk_session(
+                        import_items=restored,
+                        reserve_inline_images=reserve_imgs,
+                    )
+                    if reloads:
                         pending_prompt = (
                             f"[harness] Your edited transcript.json was rejected ({exc}); "
                             "restored the previous transcript. Please continue."
                         )
-                    else:
-                        raise
+                        self.transcript.append_user(pending_prompt)
+                        self.transcript.save(mark_good=True)
+                if self.transcript.edited_pending:
+                    self.transcript.mark_edit_accepted()
                 items_to_import = None
 
             unsubscribe = self._session.on(state.on_event)
@@ -1108,6 +1245,7 @@ class HammerHarness:
                     pending_prompt,
                     attachments=pending_attachments,
                     timeout_s=remaining_timeout,
+                    source=source,
                 )
             except Exception:
                 if not (state.reload_requested or state.budget_stop):
@@ -1132,6 +1270,7 @@ class HammerHarness:
                     if transcript_reloads > self.config.max_reloads:
                         terminal_error = f"Exceeded max transcript reloads ({self.config.max_reloads})."
                         errors.append(terminal_error)
+                        await self._destroy_session()  # already aborted for the reload
                         break
                 # Next loop creates a fresh SDK session importing the edited transcript.json,
                 # then sends the harness reload note as the continuation trigger.
@@ -1139,12 +1278,11 @@ class HammerHarness:
                 pending_prompt = state.reload_note or "[harness] loaded your edited transcript.json. Continue."
                 pending_attachments = state.reload_attachments or None
                 self.transcript.append_user(pending_prompt)
+                prompt_in_history = False
+                source = None
                 continue
 
-            if self.transcript.edited_pending:
-                self.transcript.mark_edit_accepted()
-            else:
-                self.transcript.save(mark_good=True)
+            self.transcript.save(mark_good=True)
 
             if state.errors:
                 terminal_error = state.errors[-1]
