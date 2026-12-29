@@ -1094,6 +1094,7 @@ class HammerHarness:
     def _adopt_offline_edit(self, errors: list[str]) -> bool:
         """Adopt an edit made between turns. Returns True if the SDK session must be rebuilt."""
         edit = self.transcript.detect_and_adopt_edit()
+        self.transcript.recover_unsaved()
         if edit.edited and not edit.valid:
             saved = self.transcript.archive_rejected()
             where = f" (your version was saved at {saved})" if saved else ""
@@ -1440,6 +1441,10 @@ class _TurnState:
         self._message_requested_tools = bool(tool_calls)
         self._pending_tool_calls.update(c["id"] for c in tool_calls if c["id"])
         self._pending_assistant = (content, tool_calls)
+        if tool_calls:
+            self.harness.transcript.checkpoint_unsaved(
+                [{"role": "assistant", "content": content, "tool_calls": tool_calls}]
+            )
         if not tool_calls and content:
             self.final_text = content
         self.harness.trajectory.record(
@@ -1497,6 +1502,7 @@ class _TurnState:
                     ok = bool(data.get("success", True))
                     self.harness.transcript.append_tool_result(cid, res_text, success=ok)
                     self._recorded_tool_results.add(cid)
+                    self.harness.transcript.checkpoint_unsaved()
                 self._pending_tool_calls.discard(cid)
             if self.reload_requested and not self._pending_tool_calls:
                 # Abort the current SDK session after all pending sibling tools complete

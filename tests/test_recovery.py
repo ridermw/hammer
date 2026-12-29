@@ -16,7 +16,7 @@ from test_hardening import _patch_cli_harness, _run_main
 from test_harness import FakeClient, FakeSession
 
 from hammer.config import RuntimeConfig
-from hammer.harness import RETRY_PROMPT, HammerHarness, NothingToRetryError
+from hammer.harness import RETRY_PROMPT, HammerHarness, NothingToRetryError, _TurnState
 from hammer.locking import SessionBusyError
 from hammer.permissions import PermissionPolicy
 from hammer.repl import run_repl_turn
@@ -364,6 +364,59 @@ async def test_new_prompt_supersedes_failed_turn(tmp_path: Path) -> None:
         with pytest.raises(NothingToRetryError):
             await h.retry()
     assert client.sessions[1].prompts_received == ["second"]
+
+
+async def _crash_mid_turn(tmp_path: Path) -> None:
+    """Die after native tool c1 finished and while c2 was still running."""
+    h = _harness(tmp_path, FlakyClient([[]]))
+    await h.start()
+    h.transcript.record_prompt("task")
+    h._set_turn_status("running")
+    state = _TurnState(h)
+    calls = [{"toolCallId": cid, "name": "deploy", "arguments": {}} for cid in ("c1", "c2")]
+    state.on_event({"type": "assistant.message", "data": {"content": "", "toolRequests": calls}})
+    state.on_event({"type": "tool.execution_complete",
+                    "data": {"toolCallId": "c1", "success": True, "result": {"content": "deployed"}}})
+    h._lock.release()
+
+
+@pytest.mark.parametrize("edit", [None, "accepted", "rejected", "malformed"])
+@pytest.mark.parametrize("how", ["retry", "run"])
+async def test_calls_not_yet_in_transcript_survive_process_death(
+    tmp_path: Path, how: str, edit: str | None
+) -> None:
+    await _crash_mid_turn(tmp_path)
+    path = tmp_path / "sess" / "transcript.json"
+    assert [i["role"] for i in _disk(tmp_path)] == ["user"]
+    if edit:
+        path.write_text("{broken" if edit == "malformed" else '{"items": [{"role": "user", "content": "edited"}]}',
+                        encoding="utf-8")
+    client = FlakyClient([[], [{"reply": "ok"}]], fail_import_on={0}) if edit == "rejected" else FlakyClient(
+        [[{"reply": "ok"}]])
+    async with _harness(tmp_path, client) as h:
+        res = await (h.retry() if how == "retry" else h.run("next"))
+
+    assert res.reply == "ok"
+    disk = _disk(tmp_path)
+    assert disk[0]["content"] == ("edited" if edit == "accepted" else "task")
+    results = {i["tool_call_id"]: (i["content"], i["success"]) for i in disk if i["role"] == "tool"}
+    assert results == {"c1": ("deployed", True), "c2": ("[turn failed before completion]", False)}
+    assert sum(1 for i in disk if i.get("tool_calls")) == 1
+    imported = client.sessions[-1].rpc.history.imported[0]
+    assert sum(e["type"] == "tool.execution_complete" for e in imported) == 2
+    assert not h.transcript.unsaved_path.exists()
+
+
+async def test_leftover_unsaved_items_are_not_added_twice(tmp_path: Path) -> None:
+    await _crash_mid_turn(tmp_path)
+    unsaved = tmp_path / "sess" / ".state" / "transcript.unsaved.json"
+    tail = json.loads(unsaved.read_text(encoding="utf-8"))["items"]
+    items = [{"role": "user", "content": "task"}, *tail]
+    for name in ("transcript.json", ".state/transcript.last_good.json"):
+        (tmp_path / "sess" / name).write_text(json.dumps({"items": items}), encoding="utf-8")
+    async with _harness(tmp_path, FlakyClient([[{"reply": "ok"}]])) as h:
+        await h.retry()
+    assert [i["role"] for i in _disk(tmp_path)] == ["user", "assistant", "tool", "tool", "assistant"]
 
 
 async def test_new_prompt_after_process_died_closes_unfinished_tool_call(tmp_path: Path) -> None:

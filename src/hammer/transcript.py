@@ -248,6 +248,17 @@ def _with_results_from(good: list[dict[str, Any]], current: list[dict[str, Any]]
     ]
 
 
+def _merge_unsaved(items: list[dict[str, Any]], unsaved: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Append the *unsaved* items of a dead turn, skipping calls and results that *items* already has."""
+    called = {str(c.get("id")) for it in items for c in it.get("tool_calls") or []}
+    answered = {str(it.get("tool_call_id")) for it in items if it.get("role") == "tool"}
+    return items + [
+        it for it in unsaved
+        if not (called & {str(c.get("id")) for c in it.get("tool_calls") or []})
+        and not (it.get("role") == "tool" and str(it.get("tool_call_id")) in answered)
+    ]
+
+
 class TranscriptStore:
     """Maintains transcript.json on disk, detects model edits, and supports rollback."""
 
@@ -255,6 +266,7 @@ class TranscriptStore:
         self.session_dir = session_dir
         self.path = session_dir / "transcript.json"
         self.last_good_path = session_dir / ".state" / "transcript.last_good.json"
+        self.unsaved_path = session_dir / ".state" / "transcript.unsaved.json"
         self.items: list[dict[str, Any]] = []
         self.saved_sha: str = ""
         self.saved_len: int = 0
@@ -307,6 +319,25 @@ class TranscriptStore:
         if mark_good and not self.edited_pending:
             self.last_good_path.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(self.path, self.last_good_path)
+        self.unsaved_path.unlink(missing_ok=True)
+
+    def checkpoint_unsaved(self, pending: list[dict[str, Any]] | None = None) -> None:
+        """Record items not in transcript.json yet, so a crash cannot hide tool calls that already ran.
+
+        They are kept out of transcript.json because the model may be editing that file.
+        """
+        write_json_atomic(self.unsaved_path, {"items": self.items[self.saved_len :] + (pending or [])})
+
+    def recover_unsaved(self) -> None:
+        """Add back items checkpointed by a turn that died, also to the snapshot a pending edit may roll back to."""
+        try:
+            unsaved = _parse_edit(self.unsaved_path.read_bytes(), [])
+        except Exception:
+            # Missing or unreadable: nothing to recover.
+            return
+        if self.edited_pending and (good := self._read_last_good()) is not None:
+            write_json_atomic(self.last_good_path, {"items": _merge_unsaved(good, unsaved)})
+        self.items = _merge_unsaved(self.items, unsaved)
 
     def append_user(self, content: str) -> None:
         self.items.append({"role": "user", "content": content})
