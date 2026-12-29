@@ -407,6 +407,37 @@ async def test_calls_not_yet_in_transcript_survive_process_death(
     assert not h.transcript.unsaved_path.exists()
 
 
+@pytest.mark.parametrize("after", [[], [{"role": "user", "content": "note"}]])
+async def test_edit_keeping_one_of_two_calls_still_recovers_the_other(tmp_path: Path, after: list[Any]) -> None:
+    await _crash_mid_turn(tmp_path)
+    call = {"id": "c1", "type": "function", "function": {"name": "deploy", "arguments": "{}"}}
+    edited = [{"role": "user", "content": "edited"}, {"role": "assistant", "content": "", "tool_calls": [call]}, *after]
+    (tmp_path / "sess" / "transcript.json").write_text(json.dumps({"items": edited}), encoding="utf-8")
+    async with _harness(tmp_path, FlakyClient([[{"reply": "ok"}]])) as h:
+        await h.retry()
+    shape = [[c["id"] for c in i.get("tool_calls") or []] or i.get("tool_call_id") or i["role"] for i in _disk(tmp_path)]
+    if after:
+        assert shape == ["user", ["c1"], "user", "c1", ["c2"], "c2", "assistant"]
+    else:
+        assert shape == ["user", ["c1", "c2"], "c1", "c2", "assistant"]
+
+
+async def test_running_call_survives_crash_after_its_command_edited_the_transcript(tmp_path: Path) -> None:
+    store = TranscriptStore(tmp_path / "sess")
+    call = {"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}
+    store.append_user("task")
+    store.append_assistant("", [call])
+    store.save()
+    (tmp_path / "sess" / ".state" / "turn.json").write_text('{"status": "running"}', encoding="utf-8")
+    store.path.write_text('{"items": [{"role": "user", "content": "pruned"}]}', encoding="utf-8")
+    async with _harness(tmp_path, FlakyClient([[{"reply": "ok"}]])) as h:
+        await h.retry()
+        assert not h.transcript.unsaved_path.exists()
+    disk = _disk(tmp_path)
+    assert [i["role"] for i in disk] == ["user", "assistant", "tool", "assistant"]
+    assert disk[0]["content"] == "pruned" and disk[2]["success"] is False
+
+
 async def test_leftover_unsaved_items_are_not_added_twice(tmp_path: Path) -> None:
     await _crash_mid_turn(tmp_path)
     unsaved = tmp_path / "sess" / ".state" / "transcript.unsaved.json"

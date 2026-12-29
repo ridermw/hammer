@@ -248,15 +248,33 @@ def _with_results_from(good: list[dict[str, Any]], current: list[dict[str, Any]]
     ]
 
 
+def _call_ids(item: dict[str, Any]) -> set[str]:
+    return {str(c.get("id")) for c in item.get("tool_calls") or []}
+
+
 def _merge_unsaved(items: list[dict[str, Any]], unsaved: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Append the *unsaved* items of a dead turn, skipping calls and results that *items* already has."""
-    called = {str(c.get("id")) for it in items for c in it.get("tool_calls") or []}
+    merged = list(items)
+    called = {cid for it in items for cid in _call_ids(it)}
     answered = {str(it.get("tool_call_id")) for it in items if it.get("role") == "tool"}
-    return items + [
-        it for it in unsaved
-        if not (called & {str(c.get("id")) for c in it.get("tool_calls") or []})
-        and not (it.get("role") == "tool" and str(it.get("tool_call_id")) in answered)
-    ]
+    results = [it for it in unsaved if it.get("role") == "tool" and str(it.get("tool_call_id")) not in answered]
+    # Results of calls that an edit kept go before any calls that have to be added back.
+    merged += [it for it in results if str(it.get("tool_call_id")) in called]
+    for item in unsaved:
+        if item.get("role") == "tool":
+            if item in results and str(item.get("tool_call_id")) not in called:
+                merged.append(item)
+            continue
+        missing = [c for c in item.get("tool_calls") or [] if str(c.get("id")) not in called]
+        if len(missing) == len(item.get("tool_calls") or []):
+            merged.append(item)
+        elif missing:
+            index = next(i for i, it in enumerate(merged) if _call_ids(it) & _call_ids(item))
+            if all(it.get("role") == "tool" for it in merged[index + 1 :]):
+                merged[index] = {**merged[index], "tool_calls": [*merged[index]["tool_calls"], *missing]}
+            else:
+                merged.append({**item, "tool_calls": missing})
+    return merged
 
 
 class TranscriptStore:
@@ -319,14 +337,20 @@ class TranscriptStore:
         if mark_good and not self.edited_pending:
             self.last_good_path.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(self.path, self.last_good_path)
-        self.unsaved_path.unlink(missing_ok=True)
+        if _dangling_call_ids(self.items):
+            self.checkpoint_unsaved()
+        else:
+            self.unsaved_path.unlink(missing_ok=True)
 
     def checkpoint_unsaved(self, pending: list[dict[str, Any]] | None = None) -> None:
-        """Record items not in transcript.json yet, so a crash cannot hide tool calls that already ran.
+        """Record unfinished calls and items not in transcript.json yet, so a crash cannot hide tools that ran.
 
-        They are kept out of transcript.json because the model may be editing that file.
+        They are kept outside transcript.json because a running command may be editing that file.
         """
-        write_json_atomic(self.unsaved_path, {"items": self.items[self.saved_len :] + (pending or [])})
+        dangling = set(_dangling_call_ids(self.items))
+        unfinished = (i for i, it in enumerate(self.items) if _call_ids(it) & dangling)
+        start = min(next(unfinished, self.saved_len), self.saved_len)
+        write_json_atomic(self.unsaved_path, {"items": self.items[start:] + (pending or [])})
 
     def recover_unsaved(self) -> None:
         """Add back items checkpointed by a turn that died, also to the snapshot a pending edit may roll back to."""
