@@ -393,12 +393,6 @@ class TranscriptStore:
         except Exception as exc:
             self.saved_sha = current_sha
             self.rejected_raw = raw
-            good = self._read_last_good() if self.edited_pending else None
-            if good is not None:
-                # The edit in memory was never accepted, so it is not a history to fall back to.
-                self.items = good + tail
-                self.saved_len = before_count = len(good)
-                self.edited_pending = False
             return EditCheck(
                 edited=True,
                 valid=False,

@@ -20,6 +20,7 @@ from hammer.harness import RETRY_PROMPT, HammerHarness, NothingToRetryError
 from hammer.locking import SessionBusyError
 from hammer.permissions import PermissionPolicy
 from hammer.repl import run_repl_turn
+from hammer.transcript import TranscriptStore
 
 Q = {"role": "user", "content": "old q"}
 A = {"role": "assistant", "content": "old a"}
@@ -159,6 +160,23 @@ async def test_second_edit_before_first_prompt_replaces_the_first(
     assert [e["data"]["content"] for e in client.sessions[0].rpc.history.imported[0]] == expected
     archives = [p.read_text(encoding="utf-8") for p in _outputs(tmp_path, "transcript-edit-*.json")]
     assert len(archives) == 1 and "old q" in archives[0]
+
+
+def test_malformed_sibling_edit_keeps_completed_tool_result(tmp_path: Path) -> None:
+    store = TranscriptStore(tmp_path)
+    store.append_user("task")
+    store.append_assistant("", [
+        {"id": cid, "type": "function", "function": {"name": "bash", "arguments": "{}"}} for cid in ("c1", "c2")
+    ])
+    store.save()
+    edited = [{"role": "user", "content": "pruned"}, store.items[1]]
+    store.path.write_text(json.dumps({"items": edited}), encoding="utf-8")
+    assert store.detect_and_adopt_edit().valid
+    store.append_tool_result("c1", "finished")
+    store.save()
+    store.path.write_text("{broken json", encoding="utf-8")
+    assert not store.detect_and_adopt_edit().valid
+    assert store.items == [*edited, {"role": "tool", "tool_call_id": "c1", "content": "finished", "success": True}]
 
 
 async def test_opening_a_session_never_writes_before_the_lock(tmp_path: Path) -> None:

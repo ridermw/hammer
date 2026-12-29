@@ -1098,6 +1098,9 @@ class HammerHarness:
             saved = self.transcript.archive_rejected()
             where = f" (your version was saved at {saved})" if saved else ""
             errors.append(f"Ignored invalid pre-turn transcript.json edit: {edit.error}{where}")
+            if self.transcript.edited_pending:
+                # The edit in memory was never accepted, so it is not a history to fall back to.
+                self.transcript.rollback_last_good()
         return edit.edited
 
     async def run(self, user_prompt: str) -> RunResult:
