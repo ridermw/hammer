@@ -30,7 +30,7 @@ hammer --resume <id> --retry            # or: hammer -c --retry
 hammer --resume <id> --retry --json     # same result shape as hammer -p --json
 ```
 
-In the REPL, use `/retry`. Hammer does not resend the original prompt or rerun completed tool calls. Calls that had not finished are marked as failed so the model can check their effects first. Retry is never automatic, does not undo file changes, and is refused after a normal finish, Ctrl+C, or a budget stop. Repeat model, permission and budget flags as you would for any `--resume`.
+In the REPL, use `/retry`. Hammer does not resend the original prompt or rerun completed tool calls. Calls that had not finished are marked as failed so the model can check their effects first. Retry is never automatic, does not undo file changes, and is refused after a normal finish, Ctrl+C, or a budget stop. Retry keeps the failed turn's model unless you choose another with `--model` or `/model`; a turn that used `auto` stays on `auto`, which may pick a different model. Repeat permission and budget flags as you would for any `--resume`.
 
 **Edit history offline.** You can edit a session's `transcript.json` before resuming it. The edit stays provisional until the Copilot SDK accepts it:
 

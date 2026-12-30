@@ -270,6 +270,8 @@ class HammerHarness:
             allow_paths=tuple(Path(p) for p in (getattr(config, "sandbox_allow", ()) or ())),
         )
 
+        # Set when the caller did not choose a model, so retry() keeps the failed turn's model.
+        self.reuse_failed_model = False
         self._client: Any | None = None
         self._session: Any | None = None
         self._active_state: _TurnState | None = None
@@ -496,6 +498,7 @@ class HammerHarness:
         """
         if model is not None:
             self.config.model = model
+            self.reuse_failed_model = False
         if reasoning_effort is not _UNSET:
             self.config.reasoning_effort = cast(str | None, reasoning_effort)
         if self._session is None:
@@ -1081,15 +1084,19 @@ class HammerHarness:
         if status is None:
             self._turn_status_path.unlink(missing_ok=True)
         else:
-            write_json_atomic(self._turn_status_path, {"status": status, **({"error": error} if error else {})})
+            data = {"status": status, "model": self.config.model, **({"error": error} if error else {})}
+            write_json_atomic(self._turn_status_path, data)
+
+    def _turn_status(self) -> dict[str, Any]:
+        try:
+            data = json.loads(self._turn_status_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
 
     def _can_retry(self) -> bool:
         """True after a failed turn. "running" counts too: we hold the lock, so its process died."""
-        try:
-            status = json.loads(self._turn_status_path.read_text(encoding="utf-8")).get("status")
-        except (OSError, ValueError, AttributeError):
-            return False
-        return status in ("failed", "running") and bool(self.transcript.items)
+        return self._turn_status().get("status") in ("failed", "running") and bool(self.transcript.items)
 
     def _adopt_offline_edit(self, errors: list[str]) -> bool:
         """Adopt an edit made between turns. Returns True if the SDK session must be rebuilt."""
@@ -1129,11 +1136,14 @@ class HammerHarness:
         await self.start()
         if not self._can_retry():
             raise NothingToRetryError("No failed turn to retry in this session.")
+        failed_model = self._turn_status().get("model")
+        if self.reuse_failed_model and isinstance(failed_model, str) and failed_model:
+            self.config.model = failed_model
         errors: list[str] = []
         self._adopt_offline_edit(errors)
         self.transcript.close_dangling_tool_calls("[turn failed before completion]")
         self.transcript.save(mark_good=True)
-        self.trajectory.record("retry")
+        self.trajectory.record("retry", model=self.config.model)
         return await self._run_turn(
             RETRY_PROMPT, errors=errors, items_to_import=list(self.transcript.items), source="system"
         )

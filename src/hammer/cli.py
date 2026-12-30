@@ -1273,6 +1273,7 @@ async def _cmd_headless(args: argparse.Namespace) -> int:
         skill_provider=provider,
         active_skill_markdown=active_md,
     ) as harness:
+        harness.reuse_failed_model = not args.model
         res = await (harness.retry() if args.retry else harness.run(args.prompt))
 
     result = {

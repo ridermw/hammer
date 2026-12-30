@@ -507,3 +507,44 @@ def test_cli_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pyte
 def test_cli_retry_rejects_unclear_usage(argv: list[str], capsys: pytest.CaptureFixture[str]) -> None:
     assert _run_main(argv) == 2
     assert "--retry" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("retry_args", "expected"), [([], "gpt-a"), (["--model", "gpt-b"], "gpt-b")])
+def test_cli_retry_keeps_the_failed_turns_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retry_args: list[str], expected: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HAMMER_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HAMMER_MODEL", "gpt-default")
+    fail = [{"fail": RuntimeError("503")}]
+    client = FlakyClient([fail, fail, [{"reply": "ok"}]])
+    _patch_cli_harness(monkeypatch, client)
+    assert _run_main(["-p", "task", "--model", "gpt-a"]) == 1
+    assert _run_main(["-c", "--retry", *retry_args]) == 1
+    assert _run_main(["-c", "--retry"]) == 0
+    assert [s.params["model"] for s in client.sessions] == ["gpt-a", expected, expected]
+
+
+@pytest.mark.parametrize("picked", [None, "gpt-b"])
+async def test_retry_model_after_reopening_and_switching(tmp_path: Path, picked: str | None) -> None:
+    client = FlakyClient([[{"fail": RuntimeError("503")}], [{"reply": "ok"}]])
+    async with _harness(tmp_path, client) as h:
+        await h.set_model("gpt-a")
+        with pytest.raises(RuntimeError):
+            await h.run("task")
+    async with _harness(tmp_path, client) as h:
+        h.reuse_failed_model = True
+        if picked:
+            await h.set_model(picked)
+        await h.retry()
+    assert client.sessions[1].params["model"] == (picked or "gpt-a")
+
+
+async def test_retry_without_a_recorded_model_uses_the_configured_one(tmp_path: Path) -> None:
+    _seed(tmp_path, [Q], [Q])
+    (tmp_path / "sess" / ".state" / "turn.json").write_text('{"status": "failed"}', encoding="utf-8")
+    client = FlakyClient([[{"reply": "ok"}]])
+    async with _harness(tmp_path, client) as h:
+        h.reuse_failed_model = True
+        await h.retry()
+    assert client.sessions[0].params["model"] == "auto"
