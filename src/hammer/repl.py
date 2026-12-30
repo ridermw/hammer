@@ -469,6 +469,7 @@ async def _cmd_repl(args: argparse.Namespace) -> int:
         skill_provider=provider,
         active_skill_markdown=active_md,
     ) as harness:
+        harness.reuse_failed_model = not args.model
         while True:
             try:
                 user_input = await asyncio.to_thread(prompt_session.prompt, "\n> ")
