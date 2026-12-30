@@ -30,6 +30,8 @@ hammer quota [--json] [--account <selector>]
 # Headless 1-tool worker (auto permissions by default; --stream-json emits reasoning_delta, tool_start/done, text_delta, meter, result)
 hammer -p "<task>" --model <id> --max-turns 20 --max-tokens 200000 --json
 hammer -p "<task>" --stream-json
+# If a run fails mid-turn, continue it without repeating completed tool calls
+hammer --resume <session-id> --retry --json
 
 # Interactive REPL (pass --yolo or set HAMMER_PERMISSIONS=auto to auto-approve tools)
 hammer --yolo --model claude-opus-5.5

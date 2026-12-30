@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 
-_ARCHIVE_NAME_RE = re.compile(r"^transcript-edit-(\d+)\.json$")
+_ARCHIVE_NAME_RE = re.compile(r"^transcript-(edit|rejected)-(\d+)\.json$")
 
 
 IMAGE_PART_DOC = '{"type": "image_url", "image_url": {"url": "data:image/png;base64,<BASE64>"}}'
@@ -201,6 +201,82 @@ def items_to_sdk_events(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return events
 
 
+def _parse_items(raw: bytes) -> list[dict[str, Any]]:
+    data = json.loads(raw.decode("utf-8-sig"))
+    items = data["items"] if isinstance(data, dict) and "items" in data else data
+    if not isinstance(items, list):
+        raise TranscriptError("transcript.json must contain a list or {'items': [...]}")
+    return items
+
+
+def _parse_edit(raw: bytes, tail: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Parse an edited transcript, checking that it converts to SDK events together with *tail*."""
+    items = _parse_items(raw)
+    if not all(isinstance(i, dict) for i in items):
+        raise TranscriptError('expected {"items": [{...}, ...]}')
+    items_to_sdk_events(items + tail)
+    # Lone surrogates parse as JSON but could not be saved again as UTF-8.
+    json.dumps(items, ensure_ascii=False).encode("utf-8")
+    return items
+
+
+def _dangling_call_ids(items: list[dict[str, Any]]) -> list[str]:
+    """IDs of tool calls since the last user message that have no result, newest message first."""
+    answered = {str(it.get("tool_call_id")) for it in items if it.get("role") == "tool"}
+    dangling: list[str] = []
+    for item in reversed(items):
+        if item.get("role") == "user":
+            break
+        if item.get("role") != "assistant":
+            continue
+        for call in item.get("tool_calls") or []:
+            cid = str(call.get("id") or "")
+            if cid and cid not in answered and cid not in dangling:
+                dangling.append(cid)
+    return dangling
+
+
+def _failed_result(call_id: str, content: str) -> dict[str, Any]:
+    return {"role": "tool", "tool_call_id": call_id, "content": content, "success": False}
+
+
+def _with_results_from(good: list[dict[str, Any]], current: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return *good* with each unanswered tool call answered from *current*, or marked incomplete."""
+    results = {str(it.get("tool_call_id")): it for it in current if it.get("role") == "tool"}
+    return good + [
+        results.get(cid) or _failed_result(cid, "[turn failed before completion]") for cid in _dangling_call_ids(good)
+    ]
+
+
+def _call_ids(item: dict[str, Any]) -> set[str]:
+    return {str(c.get("id")) for c in item.get("tool_calls") or []}
+
+
+def _merge_unsaved(items: list[dict[str, Any]], unsaved: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Append the *unsaved* items of a dead turn, skipping calls and results that *items* already has."""
+    merged = list(items)
+    called = {cid for it in items for cid in _call_ids(it)}
+    answered = {str(it.get("tool_call_id")) for it in items if it.get("role") == "tool"}
+    results = [it for it in unsaved if it.get("role") == "tool" and str(it.get("tool_call_id")) not in answered]
+    # Results of calls that an edit kept go before any calls that have to be added back.
+    merged += [it for it in results if str(it.get("tool_call_id")) in called]
+    for item in unsaved:
+        if item.get("role") == "tool":
+            if item in results and str(item.get("tool_call_id")) not in called:
+                merged.append(item)
+            continue
+        missing = [c for c in item.get("tool_calls") or [] if str(c.get("id")) not in called]
+        if len(missing) == len(item.get("tool_calls") or []):
+            merged.append(item)
+        elif missing:
+            index = next(i for i, it in enumerate(merged) if _call_ids(it) & _call_ids(item))
+            if all(it.get("role") == "tool" for it in merged[index + 1 :]):
+                merged[index] = {**merged[index], "tool_calls": [*merged[index]["tool_calls"], *missing]}
+            else:
+                merged.append({**item, "tool_calls": missing})
+    return merged
+
+
 class TranscriptStore:
     """Maintains transcript.json on disk, detects model edits, and supports rollback."""
 
@@ -208,24 +284,50 @@ class TranscriptStore:
         self.session_dir = session_dir
         self.path = session_dir / "transcript.json"
         self.last_good_path = session_dir / ".state" / "transcript.last_good.json"
+        self.unsaved_path = session_dir / ".state" / "transcript.unsaved.json"
         self.items: list[dict[str, Any]] = []
         self.saved_sha: str = ""
         self.saved_len: int = 0
         self.edited_pending: bool = False
+        self.rejected_raw: bytes | None = None
+        self._offline_edit: EditCheck | None = None
 
     def load_existing(self) -> bool:
-        """Load transcript.json from disk if present. Returns True if loaded."""
+        """Load transcript.json from disk if present, without writing anything. Returns True if loaded.
+
+        A file that differs from the last accepted snapshot was edited while Hammer was not
+        running. A usable edit is loaded provisionally (``edited_pending``); an unusable one is
+        ignored in favor of the snapshot. ``detect_and_adopt_edit`` reports either case once.
+        """
         if not self.path.exists():
             return False
         raw = self.path.read_bytes()
-        data = json.loads(raw.decode("utf-8-sig"))
-        items = data["items"] if isinstance(data, dict) and "items" in data else data
-        if not isinstance(items, list):
-            raise TranscriptError("transcript.json must contain a list or {'items': [...]}")
-        self.items = items
+        good = self._read_last_good()
+        baseline = _parse_items(raw) if good is None else good
+        self._offline_edit = None
+        self.rejected_raw = None
+        self.edited_pending = False
+        self.items = baseline
+        if good is not None:
+            try:
+                self.items = _parse_edit(raw, [])
+            except Exception as exc:
+                self.rejected_raw = raw
+                self._offline_edit = EditCheck(True, False, len(good), len(good), error=str(exc))
+            else:
+                if self.items != good:
+                    self.edited_pending = True
+                    self._offline_edit = EditCheck(True, True, len(good), len(self.items))
         self.saved_sha = sha256_bytes(raw)
         self.saved_len = len(self.items)
         return True
+
+    def _read_last_good(self) -> list[dict[str, Any]] | None:
+        try:
+            return _parse_edit(self.last_good_path.read_bytes(), [])
+        except Exception:
+            # Missing or unreadable: there is no snapshot to fall back to.
+            return None
 
     def save(self, *, mark_good: bool = True) -> None:
         """Write current items to transcript.json and optionally snapshot last_good."""
@@ -235,9 +337,44 @@ class TranscriptStore:
         if mark_good and not self.edited_pending:
             self.last_good_path.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(self.path, self.last_good_path)
+        if _dangling_call_ids(self.items):
+            self.checkpoint_unsaved()
+        else:
+            self.unsaved_path.unlink(missing_ok=True)
+
+    def checkpoint_unsaved(self, pending: list[dict[str, Any]] | None = None) -> None:
+        """Record unfinished calls and items not in transcript.json yet, so a crash cannot hide tools that ran.
+
+        They are kept outside transcript.json because a running command may be editing that file.
+        """
+        dangling = set(_dangling_call_ids(self.items))
+        unfinished = (i for i, it in enumerate(self.items) if _call_ids(it) & dangling)
+        start = min(next(unfinished, self.saved_len), self.saved_len)
+        write_json_atomic(self.unsaved_path, {"items": self.items[start:] + (pending or [])})
+
+    def recover_unsaved(self) -> None:
+        """Add back items checkpointed by a turn that died, also to the snapshot a pending edit may roll back to."""
+        try:
+            unsaved = _parse_edit(self.unsaved_path.read_bytes(), [])
+        except Exception:
+            # Missing or unreadable: nothing to recover.
+            return
+        if self.edited_pending and (good := self._read_last_good()) is not None:
+            write_json_atomic(self.last_good_path, {"items": _merge_unsaved(good, unsaved)})
+        self.items = _merge_unsaved(self.items, unsaved)
 
     def append_user(self, content: str) -> None:
         self.items.append({"role": "user", "content": content})
+
+    def record_prompt(self, content: str) -> None:
+        """Append and persist a user prompt, including to the snapshot a provisional edit may roll back to."""
+        if self.edited_pending:
+            good = self._read_last_good()
+            if good is not None:
+                good = _with_results_from(good, self.items)
+                write_json_atomic(self.last_good_path, {"items": [*good, {"role": "user", "content": content}]})
+        self.append_user(content)
+        self.save(mark_good=True)
 
     def append_assistant(self, content: str, tool_calls: list[dict[str, Any]] | None = None) -> None:
         entry: dict[str, Any] = {"role": "assistant", "content": content}
@@ -261,33 +398,30 @@ class TranscriptStore:
         Used after a user interrupt so the transcript stays a valid tool-call sequence.
         Returns the number of synthetic results appended.
         """
-        answered = {str(it.get("tool_call_id")) for it in self.items if it.get("role") == "tool"}
-        added = 0
-        for idx in range(len(self.items) - 1, -1, -1):
-            item = self.items[idx]
-            if item.get("role") == "user":
-                break
-            if item.get("role") != "assistant":
-                continue
-            for call in item.get("tool_calls") or []:
-                cid = str(call.get("id") or "")
-                if cid and cid not in answered:
-                    self.append_tool_result(cid, content, success=False)
-                    answered.add(cid)
-                    added += 1
-        return added
+        dangling = _dangling_call_ids(self.items)
+        self.items.extend(_failed_result(cid, content) for cid in dangling)
+        return len(dangling)
+
+    def _next_archive_path(self, label: str) -> Path:
+        outputs_dir = self.session_dir / "log" / "outputs"
+        outputs_dir.mkdir(parents=True, exist_ok=True)
+        matches = (_ARCHIVE_NAME_RE.match(entry.name) for entry in outputs_dir.iterdir())
+        highest = max((int(m.group(2)) for m in matches if m and m.group(1) == label), default=0)
+        return outputs_dir / f"transcript-{label}-{highest + 1:03d}.json"
 
     def _archive_pre_edit_snapshot(self, before_items: list[dict[str, Any]]) -> Path:
         """Archive the pre-edit transcript under log/outputs/ so pruned facts stay re-observable."""
-        outputs_dir = self.session_dir / "log" / "outputs"
-        outputs_dir.mkdir(parents=True, exist_ok=True)
-        highest = 0
-        for entry in outputs_dir.iterdir():
-            match = _ARCHIVE_NAME_RE.match(entry.name)
-            if match:
-                highest = max(highest, int(match.group(1)))
-        archive = outputs_dir / f"transcript-edit-{highest + 1:03d}.json"
+        archive = self._next_archive_path("edit")
         write_json_atomic(archive, {"items": before_items})
+        return archive
+
+    def archive_rejected(self) -> Path | None:
+        """Keep an unusable transcript.json byte for byte before the next save overwrites it."""
+        if self.rejected_raw is None:
+            return None
+        archive = self._next_archive_path("rejected")
+        archive.write_bytes(self.rejected_raw)
+        self.rejected_raw = None
         return archive
 
     def detect_and_adopt_edit(self) -> EditCheck:
@@ -296,21 +430,24 @@ class TranscriptStore:
             return EditCheck(edited=False, valid=True, items_before=len(self.items), items_after=len(self.items))
         raw = self.path.read_bytes()
         current_sha = sha256_bytes(raw)
+        offline, self._offline_edit = self._offline_edit, None
+        if offline is not None and offline.valid:
+            # The snapshot is the only copy of the original history, even if the file changed again since.
+            offline.archive_path = self._archive_pre_edit_snapshot(self._read_last_good() or [])
         if current_sha == self.saved_sha:
+            if offline is not None:
+                return offline
             return EditCheck(edited=False, valid=True, items_before=len(self.items), items_after=len(self.items))
 
         before_items = list(self.items[: self.saved_len])
         tail = self.items[self.saved_len :]
         before_count = self.saved_len
         try:
-            data = json.loads(raw.decode("utf-8-sig"))
-            edited_items = data["items"] if isinstance(data, dict) and "items" in data else data
-            if not isinstance(edited_items, list) or not all(isinstance(i, dict) for i in edited_items):
-                raise TranscriptError('expected {"items": [{...}, ...]}')
             # Validate SDK conversion up front so broken edits are rejected before reloading the session.
-            items_to_sdk_events(edited_items + tail)
+            edited_items = _parse_edit(raw, tail)
         except Exception as exc:
             self.saved_sha = current_sha
+            self.rejected_raw = raw
             return EditCheck(
                 edited=True,
                 valid=False,
@@ -320,10 +457,11 @@ class TranscriptStore:
                 error=str(exc),
             )
 
-        archive_path = self._archive_pre_edit_snapshot(before_items)
+        archive_path = (offline and offline.archive_path) or self._archive_pre_edit_snapshot(before_items)
         self.items = edited_items + tail
         self.saved_sha = current_sha
         self.edited_pending = True
+        self.rejected_raw = None
         return EditCheck(
             edited=True,
             valid=True,
@@ -338,11 +476,16 @@ class TranscriptStore:
         self.save(mark_good=True)
 
     def rollback_last_good(self) -> bool:
-        """Restore the last accepted transcript snapshot after an API rejection."""
-        if not self.last_good_path.exists():
+        """Restore the last accepted snapshot after an API rejection.
+
+        The rejected transcript is archived, and results of tools that finished after the
+        snapshot was taken are carried over so completed work is not lost.
+        """
+        good = self._read_last_good()
+        if good is None:
             return False
-        data = json.loads(self.last_good_path.read_text(encoding="utf-8"))
-        self.items = data["items"] if isinstance(data, dict) else data
+        write_json_atomic(self._next_archive_path("rejected"), {"items": self.items})
+        self.items = _with_results_from(good, self.items)
         self.edited_pending = False
-        self.save(mark_good=False)
+        self.save(mark_good=True)
         return True

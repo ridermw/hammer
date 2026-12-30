@@ -16,7 +16,7 @@ from rich.markup import escape
 from hammer import __version__
 from hammer.auth import ModelEntry
 from hammer.config import RuntimeConfig, SessionInfo, list_sessions, make_session_dir
-from hammer.harness import HammerHarness, RunResult
+from hammer.harness import HammerHarness, NothingToRetryError, RunResult
 from hammer.permissions import PermissionPolicy
 from hammer.skills import LocalSkillProvider
 from hammer.terminal import sanitize_terminal_text
@@ -24,8 +24,9 @@ from hammer.terminal import sanitize_terminal_text
 
 REPL_HELP = (
     "Commands: /account [selector], /model [id], /effort <low|medium|high|off>, /thinking [on|off], "
-    "/yolo, /jobs [tail|kill <pid>], /skills, /sessions, /clear, /status, /transcript, /help, /exit"
+    "/yolo, /jobs [tail|kill <pid>], /retry, /skills, /sessions, /clear, /status, /transcript, /help, /exit"
 )
+RETRY_HINT = "Use /retry to continue from the saved history."
 EFFORT_CHOICES = ("low", "medium", "high", "off")
 
 
@@ -118,13 +119,13 @@ async def _cancel_turn(harness: HammerHarness, task: "asyncio.Future[Any]") -> N
 
 async def run_turn_interruptible(
     harness: HammerHarness,
-    text: str,
+    text: str | None,
     *,
     install_sigint: bool = True,
 ) -> RunResult | None:
-    """Run one turn; Ctrl+C cancels the turn via harness.cancel() and returns None instead of exiting."""
+    """Run one turn (or retry the failed one if text is None); Ctrl+C cancels the turn via harness.cancel() and returns None instead of exiting."""
     loop = asyncio.get_running_loop()
-    task = asyncio.ensure_future(harness.run(text))
+    task = asyncio.ensure_future(harness.retry() if text is None else harness.run(text))
     interrupted = False
 
     def on_sigint() -> None:
@@ -171,6 +172,29 @@ async def run_turn_interruptible(
         if (installed or fallback_installed) and previous_handler is not None:
             with contextlib.suppress(Exception):
                 signal.signal(signal.SIGINT, previous_handler)
+
+
+async def run_repl_turn(harness: HammerHarness, text: str | None, *, out: Console, err: Console) -> None:
+    """Run or retry (text=None) one turn and print its outcome. A failed turn returns to the prompt."""
+    try:
+        res = await run_turn_interruptible(harness, text)
+    except NothingToRetryError as exc:
+        err.print(f"[yellow]{escape(str(exc))}[/yellow]")
+        return
+    except Exception as exc:
+        out.print()
+        err.print(f"[red]Turn failed: {escape(sanitize_terminal_text(str(exc) or type(exc).__name__))}[/red]")
+        err.print(f"[dim]{RETRY_HINT}[/dim]")
+        return
+    out.print()
+    if res is None:
+        err.print("[yellow]Interrupted.[/yellow] [dim]Turn cancelled; back at the prompt.[/dim]")
+        return
+    err.print(f"[dim]{harness.meter.format_line()}[/dim]")
+    for e in res.errors:
+        err.print(f"[red]{escape(sanitize_terminal_text(str(e)))}[/red]")
+    if res.terminal_error:
+        err.print(f"[dim]{RETRY_HINT}[/dim]")
 
 
 async def _repl_account(harness: HammerHarness, selector: str, prompt_session: Any, out: Console) -> None:
@@ -457,6 +481,9 @@ async def _cmd_repl(args: argparse.Namespace) -> int:
             if not text:
                 continue
             parsed = parse_repl_command(text)
+            if parsed is not None and parsed[0] == "retry":
+                await run_repl_turn(harness, None, out=out, err=err)
+                continue
             if parsed is not None:
                 if not await handle_repl_command(
                     harness,
@@ -471,12 +498,5 @@ async def _cmd_repl(args: argparse.Namespace) -> int:
                     break
                 continue
 
-            res = await run_turn_interruptible(harness, text)
-            out.print()
-            if res is None:
-                err.print("[yellow]Interrupted.[/yellow] [dim]Turn cancelled; back at the prompt.[/dim]")
-                continue
-            err.print(f"[dim]{harness.meter.format_line()}[/dim]")
-            for e in res.errors:
-                err.print(f"[red]{escape(sanitize_terminal_text(str(e)))}[/red]")
+            await run_repl_turn(harness, text, out=out, err=err)
     return 0
